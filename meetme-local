@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Run Meetme on this Mac through Caddy and a named Cloudflare Tunnel."""
+import argparse
+import json
+import ipaddress
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from urllib.request import urlopen
+
+ROOT = Path(__file__).resolve().parent.parent
+RUNTIME = ROOT / '.meetme-local'
+STATE = RUNTIME / 'processes.json'
+SETTINGS = RUNTIME / 'tunnel.json'
+API = ROOT / 'meetme-api'
+FRONTEND = ROOT / 'meetme-frontend'
+DEFAULT_HOST = 'meetme.filehideout.com'
+TUNNEL_NAME = 'meetme-filehideout-local'
+
+
+def prepare_runtime():
+    RUNTIME.mkdir(mode=0o700, exist_ok=True)
+    RUNTIME.chmod(0o700)
+
+
+def save(path, value):
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(json.dumps(value, indent=2) + '\n')
+    temporary.chmod(0o600)
+    temporary.replace(path)
+
+
+def read(path):
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def executable(name):
+    value = shutil.which(name)
+    if not value:
+        raise RuntimeError(f'{name} is not installed or not on PATH.')
+    return value
+
+
+def run(args, cwd=ROOT, env=None, capture=False):
+    result = subprocess.run(args, cwd=cwd, env=env, text=True,
+                            stdout=subprocess.PIPE if capture else None,
+                            stderr=subprocess.PIPE if capture else None)
+    if result.returncode:
+        if capture:
+            print(result.stderr.strip(), file=sys.stderr)
+        raise RuntimeError(f'{Path(args[0]).name} command failed (exit {result.returncode}).')
+    return result.stdout if capture else ''
+
+
+def process_start(pid):
+    result = subprocess.run(['ps', '-p', str(pid), '-o', 'lstart='], capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else ''
+
+
+def alive(record):
+    return bool(record.get('started') and process_start(record['pid']) == record['started'])
+
+
+def environment(host):
+    env = os.environ.copy()
+    # Vite needs a current Node; the user's interactive nvm selection may be older.
+    brew_node = Path('/opt/homebrew/opt/node/bin')
+    if (brew_node / 'node').exists():
+        env['PATH'] = str(brew_node) + os.pathsep + env['PATH']
+    env.update({
+        'APP_ENV': 'production', 'APP_DEBUG': 'false',
+        'APP_URL': f'https://{host}', 'SANCTUM_STATEFUL_DOMAINS': host,
+        'SESSION_DOMAIN': 'null', 'SESSION_SECURE_COOKIE': 'true',
+        'SESSION_COOKIE': 'meetme_call_session', 'TRUSTED_PROXIES': '127.0.0.1,::1',
+        'VITE_API_BASE_URL': '/api', 'MEETME_DIST': str(FRONTEND / 'dist'),
+        'PHP_CLI_SERVER_WORKERS': '4',
+    })
+    return env
+
+
+def spawn(name, args, cwd, env, state):
+    logfile = RUNTIME / f'{name}.log'
+    with logfile.open('w') as stream:
+        logfile.chmod(0o600)
+        process = subprocess.Popen(args, cwd=cwd, env=env, stdout=stream,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
+    time.sleep(0.15)
+    started = process_start(process.pid)
+    if not started or process.poll() is not None:
+        raise RuntimeError(f'{name} failed to start. See {logfile}.')
+    state['services'][name] = {'pid': process.pid, 'started': started}
+    save(STATE, state)
+
+
+def wait_for(url, state, name, seconds=20):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not alive(state['services'][name]):
+            raise RuntimeError(f'{name} stopped. See {RUNTIME / (name + ".log")}.')
+        try:
+            with urlopen(url, timeout=1) as response:
+                if response.status == 200:
+                    return
+        except (OSError, TimeoutError):
+            pass
+        time.sleep(0.3)
+    raise RuntimeError(f'{name} did not become ready. See {RUNTIME / (name + ".log")}.')
+
+
+def stop():
+    state = read(STATE)
+    records = list(state.get('services', {}).items())
+    for name, record in reversed(records):
+        if alive(record) and os.getpgid(record['pid']) == record['pid']:
+            os.killpg(record['pid'], signal.SIGTERM)
+            print(f'Stopped {name}.')
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and any(alive(record) for _, record in records):
+        time.sleep(0.15)
+    for _, record in records:
+        if alive(record) and os.getpgid(record['pid']) == record['pid']:
+            os.killpg(record['pid'], signal.SIGKILL)
+    STATE.unlink(missing_ok=True)
+
+
+def setup(host):
+    if not re.fullmatch(r'(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,63}', host):
+        raise RuntimeError('Enter a valid hostname without https:// or a path.')
+    cloudflared = executable('cloudflared')
+    settings = read(SETTINGS)
+    if settings.get('hostname') == host and Path(settings.get('credentials', '')).is_file():
+        print(f'Tunnel is already configured for https://{host}.')
+        return
+    if not (Path.home() / '.cloudflared' / 'cert.pem').is_file():
+        print('Authorize Cloudflare in the browser and choose filehideout.com.', flush=True)
+        run([cloudflared, 'tunnel', 'login'])
+    tunnels = (json.loads(run([cloudflared, 'tunnel', 'list', '--output', 'json'], capture=True)) or [])
+    existing = next((tunnel for tunnel in tunnels if tunnel['name'] == TUNNEL_NAME), None)
+    if existing:
+        tunnel_id = existing['id']
+        credentials = Path.home() / '.cloudflared' / f'{tunnel_id}.json'
+        if not credentials.is_file():
+            raise RuntimeError('That tunnel already exists, but its local credentials are missing. Restore its credentials before using it.')
+    else:
+        run([cloudflared, 'tunnel', 'create', TUNNEL_NAME])
+        tunnels = (json.loads(run([cloudflared, 'tunnel', 'list', '--output', 'json'], capture=True)) or [])
+        tunnel_id = next(tunnel['id'] for tunnel in tunnels if tunnel['name'] == TUNNEL_NAME)
+        credentials = Path.home() / '.cloudflared' / f'{tunnel_id}.json'
+    # Cloudflared refuses to overwrite an existing DNS record by default.
+    run([cloudflared, 'tunnel', 'route', 'dns', tunnel_id, host])
+    config = RUNTIME / 'cloudflared.yml'
+    config.write_text(
+        f'tunnel: {tunnel_id}\ncredentials-file: {json.dumps(str(credentials))}\n'
+        'metrics: 127.0.0.1:20241\n'
+        'ingress:\n'
+        f'  - hostname: {host}\n    service: http://127.0.0.1:8088\n'
+        '  - service: http_status:404\n'
+    )
+    config.chmod(0o600)
+    save(SETTINGS, {'hostname': host, 'id': tunnel_id, 'credentials': str(credentials), 'config': str(config)})
+    print(f'Ready: ./meetme-local start will publish https://{host}.')
+
+
+def start(local_only=False, skip_build=False):
+    if any(alive(record) for record in read(STATE).get('services', {}).values()):
+        raise RuntimeError('Meetme is already running. Use ./meetme-local status or stop it before starting again.')
+    settings = read(SETTINGS)
+    if not local_only and not settings:
+        raise RuntimeError('Connect your domain first: ./meetme-local setup')
+    host = settings.get('hostname', DEFAULT_HOST)
+    env = environment(host)
+    php, caddy = executable('php'), executable('caddy')
+    if not local_only:
+        executable('cloudflared')
+    for port in [8088, 8089] + ([] if local_only else [20241]):
+        with socket.socket() as probe:
+            try:
+                probe.bind(('127.0.0.1', port))
+            except OSError:
+                raise RuntimeError(f'Port {port} is occupied. Stop that process or an earlier Meetme run first.') from None
+    run([php, 'artisan', 'config:clear', '--no-interaction'], API, env)
+    run([php, 'artisan', 'migrate:status', '--no-interaction'], API, env)
+    if not skip_build:
+        npm = shutil.which('npm', path=env['PATH'])
+        if not npm:
+            raise RuntimeError('npm is required to build Vue.')
+        run([npm, 'run', 'build'], FRONTEND, env)
+    if not (FRONTEND / 'dist' / 'index.html').is_file():
+        raise RuntimeError('The Vue build is missing. Run start without --skip-build.')
+    run([caddy, 'validate', '--config', str(API / 'Caddyfile.local'), '--adapter', 'caddyfile'], env=env)
+    state = {'hostname': host, 'local_only': local_only, 'services': {}}
+    save(STATE, state)
+    try:
+        router = API / 'vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php'
+        spawn('api', [php, '-S', '127.0.0.1:8089', '-t', str(API / 'public'), str(router)], API / 'public', env, state)
+        wait_for('http://127.0.0.1:8089/up', state, 'api')
+        spawn('queue', [php, 'artisan', 'queue:work', '--sleep=3', '--tries=5', '--timeout=60'], API, env, state)
+        spawn('caddy', [caddy, 'run', '--config', str(API / 'Caddyfile.local'), '--adapter', 'caddyfile'], ROOT, env, state)
+        wait_for('http://127.0.0.1:8088/up', state, 'caddy')
+        if shutil.which('caffeinate'):
+            spawn('awake', ['caffeinate', '-i'], ROOT, env, state)
+        if not local_only:
+            spawn('tunnel', [executable('cloudflared'), 'tunnel', '--config', settings['config'], '--no-autoupdate', 'run', settings['id']], ROOT, env, state)
+            wait_for('http://127.0.0.1:20241/ready', state, 'tunnel', seconds=35)
+    except BaseException:
+        stop()
+        raise
+    print(f'Running: {"http://127.0.0.1:8088 (local check only)" if local_only else "https://" + host}')
+    print(f'Logs: {RUNTIME}')
+    print('To stop: ./meetme-local stop')
+
+
+def open_site():
+    settings = read(SETTINGS)
+    if not settings:
+        raise RuntimeError('Connect your domain first: ./meetme-local setup')
+    host = settings['hostname']
+    url = 'https://' + host
+    try:
+        socket.getaddrinfo(host, 443)
+    except socket.gaierror:
+        # A just-created hostname may remain negatively cached by the local resolver.
+        from urllib.parse import urlencode
+        from urllib.request import Request
+        query = 'https://cloudflare-dns.com/dns-query?' + urlencode({'name': host, 'type': 'A'})
+        with urlopen(Request(query, headers={'Accept': 'application/dns-json'}), timeout=15) as response:
+            answer = json.load(response)
+        addresses = [str(ipaddress.IPv4Address(item['data'])) for item in answer.get('Answer', []) if item['type'] == 1]
+        chrome = Path('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+        if not addresses or not chrome.is_file():
+            raise RuntimeError('Your network still caches the previous DNS lookup. Retry after the DNS cache expires, or use Cloudflare DNS (1.1.1.1).')
+        profile = RUNTIME / 'browser-profile'
+        profile.mkdir(mode=0o700, exist_ok=True)
+        profile.chmod(0o700)
+        subprocess.Popen([
+            str(chrome), '--user-data-dir=' + str(profile),
+            '--host-resolver-rules=MAP ' + host + ' ' + addresses[0],
+            '--no-first-run', '--no-default-browser-check', url,
+        ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        print(f'Opened {url} in a separate Chrome window using current Cloudflare DNS.')
+        print('Your normal network DNS will catch up when its old cached lookup expires.')
+    else:
+        run(['open', url])
+        print('Opened ' + url)
+
+
+def status():
+    state = read(STATE)
+    if not state:
+        print('Meetme is stopped.')
+        return
+    print(f'Address: {"http://127.0.0.1:8088" if state.get("local_only") else "https://" + state["hostname"]}')
+    for name, record in state['services'].items():
+        print(f'{name}: {"running" if alive(record) else "stopped"} (PID {record["pid"]})')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest='action', required=True)
+    configure = actions.add_parser('setup', help='Authorize Cloudflare, create the tunnel, and connect DNS.')
+    configure.add_argument('--hostname', default=DEFAULT_HOST)
+    launch = actions.add_parser('start', help='Build Vue and start the API, Caddy, queue worker, and tunnel.')
+    launch.add_argument('--local-only', action='store_true', help='Check local serving without publishing a tunnel.')
+    launch.add_argument('--skip-build', action='store_true', help='Use the existing Vue build.')
+    actions.add_parser('stop', help='Stop only the processes started by this launcher.')
+    actions.add_parser('status', help='Show running services.')
+    actions.add_parser('open', help='Open the public site, including during local DNS-cache propagation.')
+    args = parser.parse_args()
+    prepare_runtime()
+    try:
+        if args.action == 'setup':
+            setup(args.hostname.lower())
+        elif args.action == 'start':
+            start(args.local_only, args.skip_build)
+        elif args.action == 'stop':
+            stop()
+        elif args.action == 'open':
+            open_site()
+        else:
+            status()
+    except (RuntimeError, OSError, ValueError, KeyError) as error:
+        print(f'Error: {error}', file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == '__main__':
+    main()
